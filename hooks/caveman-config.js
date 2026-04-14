@@ -5,8 +5,8 @@
 //   1. CAVEMAN_DEFAULT_MODE environment variable
 //   2. Config file defaultMode field:
 //      - $XDG_CONFIG_HOME/caveman/config.json (any platform, if set)
-//      - ~/.config/caveman/config.json (macOS / Linux fallback)
-//      - %APPDATA%\caveman\config.json (Windows fallback)
+//      - ~/.config/caveman/config.json (all platforms fallback)
+//      - %APPDATA%\caveman\config.json (Windows fallback if ~/.config missing)
 //   3. 'full'
 
 const fs = require('fs');
@@ -19,21 +19,29 @@ const VALID_MODES = [
   'commit', 'review', 'compress'
 ];
 
-function getConfigDir() {
+function getConfigDirs() {
+  const dirs = [];
+
   if (process.env.XDG_CONFIG_HOME) {
-    return path.join(process.env.XDG_CONFIG_HOME, 'caveman');
+    dirs.push(path.join(process.env.XDG_CONFIG_HOME, 'caveman'));
   }
+
+  dirs.push(path.join(os.homedir(), '.config', 'caveman'));
+
   if (process.platform === 'win32') {
-    return path.join(
-      process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'),
-      'caveman'
+    dirs.push(
+      path.join(
+        process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'),
+        'caveman'
+      )
     );
   }
-  return path.join(os.homedir(), '.config', 'caveman');
+
+  return [...new Set(dirs)];
 }
 
 function getConfigPath() {
-  return path.join(getConfigDir(), 'config.json');
+  return path.join(getConfigDirs()[0], 'config.json');
 }
 
 function getDefaultMode() {
@@ -45,10 +53,14 @@ function getDefaultMode() {
 
   // 2. Config file
   try {
-    const configPath = getConfigPath();
-    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-    if (config.defaultMode && VALID_MODES.includes(config.defaultMode.toLowerCase())) {
-      return config.defaultMode.toLowerCase();
+    for (const configDir of getConfigDirs()) {
+      const configPath = path.join(configDir, 'config.json');
+      if (!fs.existsSync(configPath)) continue;
+
+      const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      if (config.defaultMode && VALID_MODES.includes(config.defaultMode.toLowerCase())) {
+        return config.defaultMode.toLowerCase();
+      }
     }
   } catch (e) {
     // Config file doesn't exist or is invalid — fall through
@@ -58,4 +70,4 @@ function getDefaultMode() {
   return 'full';
 }
 
-module.exports = { getDefaultMode, getConfigDir, getConfigPath, VALID_MODES };
+module.exports = { getDefaultMode, getConfigDirs, getConfigPath, VALID_MODES };
