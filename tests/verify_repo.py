@@ -91,6 +91,61 @@ def verify_synced_files() -> None:
     print("Synced copies and caveman.skill zip OK")
 
 
+def verify_extension_sync() -> None:
+    section("Copilot CLI Extension Sync")
+    ext_dir = ROOT / ".github/extensions/caveman"
+
+    # Extension files exist
+    for name in ("extension.mjs", "rules.mjs", "parser.mjs", "config.js"):
+        ensure((ext_dir / name).exists(), f"Extension file missing: {name}")
+
+    # parser.mjs matches canonical source
+    canonical = (ROOT / "lib/caveman-mode-parser.mjs").read_text(encoding="utf-8")
+    copy = (ext_dir / "parser.mjs").read_text(encoding="utf-8")
+    ensure(canonical == copy, "parser.mjs out of sync with lib/caveman-mode-parser.mjs")
+
+    canonical_config = (ROOT / "lib/caveman-config.js").read_text(encoding="utf-8")
+    hook_config = (ROOT / "hooks/caveman-config.js").read_text(encoding="utf-8")
+    extension_config = (ext_dir / "config.js").read_text(encoding="utf-8")
+    ensure(hook_config == canonical_config, "hooks/caveman-config.js out of sync with lib/caveman-config.js")
+    ensure(extension_config == canonical_config, ".github/extensions/caveman/config.js out of sync with lib/caveman-config.js")
+
+    # rules.mjs contains expected exports with non-empty content
+    rules_text = (ext_dir / "rules.mjs").read_text(encoding="utf-8")
+    for export_name in ("CAVEMAN_SKILL", "CAVEMAN_COMMIT_SKILL", "CAVEMAN_REVIEW_SKILL",
+                        "CAVEMAN_HELP_SKILL", "CAVEMAN_COMPRESS_SKILL"):
+        ensure(f"export const {export_name}" in rules_text,
+               f"rules.mjs missing export: {export_name}")
+        # Verify export is not an empty string
+        idx = rules_text.find(f"export const {export_name}")
+        ensure(idx != -1 and '""' not in rules_text[idx:idx+len(export_name)+30],
+               f"rules.mjs export {export_name} appears empty")
+
+    print("Copilot CLI extension files present and in sync")
+
+
+def verify_copilot_installer_static() -> None:
+    section("Copilot CLI Installer")
+
+    installer = ROOT / "scripts/install-copilot-extension.mjs"
+    installer_sh = ROOT / "scripts/install-copilot-extension.sh"
+    installer_ps1 = ROOT / "scripts/install-copilot-extension.ps1"
+
+    ensure(installer.exists(), "Copilot installer missing")
+    ensure(installer_sh.exists(), "Copilot shell wrapper missing")
+    ensure(installer_ps1.exists(), "Copilot PowerShell wrapper missing")
+
+    run(["node", "scripts/install-copilot-extension.mjs", "--help"])
+    run(["bash", "-n", "scripts/install-copilot-extension.sh"])
+
+    shell_text = installer_sh.read_text(encoding="utf-8")
+    ps1_text = installer_ps1.read_text(encoding="utf-8")
+    ensure("install-copilot-extension.mjs" in shell_text, "Shell wrapper missing installer reference")
+    ensure("install-copilot-extension.mjs" in ps1_text, "PowerShell wrapper missing installer reference")
+
+    print("Copilot CLI installer files present and wired")
+
+
 def verify_manifests_and_syntax() -> None:
     section("Manifests And Syntax")
 
@@ -105,9 +160,19 @@ def verify_manifests_and_syntax() -> None:
     for path in manifest_paths:
         read_json(path)
 
+    run(["node", "--check", "lib/caveman-config.js"])
     run(["node", "--check", "hooks/caveman-config.js"])
     run(["node", "--check", "hooks/caveman-activate.js"])
     run(["node", "--check", "hooks/caveman-mode-tracker.js"])
+
+    # Copilot CLI extension syntax (ES module). Use --check instead of dynamic
+    # import because the SDK package is only available inside Copilot CLI.
+    run(["node", "--check", ".github/extensions/caveman/extension.mjs"])
+    run(["node", "--check", ".github/extensions/caveman/config.js"])
+    run(["node", "--input-type=module", "-e",
+         f"import('{(ROOT / '.github/extensions/caveman/rules.mjs').as_posix()}')"])
+    run(["node", "--input-type=module", "-e",
+         f"import('{(ROOT / '.github/extensions/caveman/parser.mjs').as_posix()}')"])
     run(["bash", "-n", "hooks/install.sh"])
     run(["bash", "-n", "hooks/uninstall.sh"])
     run(["bash", "-n", "hooks/caveman-statusline.sh"])
@@ -225,7 +290,7 @@ def verify_hook_install_flow() -> None:
             ["node", "hooks/caveman-activate.js"],
             env={"HOME": str(home)},
         )
-        ensure("CAVEMAN MODE ACTIVE." in activate.stdout, "activation output missing caveman banner")
+        ensure("CAVEMAN MODE ACTIVE — level: full" in activate.stdout, "activation output missing caveman banner")
         ensure("STATUSLINE SETUP NEEDED" not in activate.stdout, "activation should stay quiet when custom statusline exists")
         ensure((claude_dir / ".caveman-active").read_text() == "full", "activation flag should default to full")
 
@@ -234,14 +299,14 @@ def verify_hook_install_flow() -> None:
             ["node", "hooks/caveman-activate.js"],
             env={"HOME": str(home), "CAVEMAN_DEFAULT_MODE": "ultra"},
         )
-        ensure("CAVEMAN MODE ACTIVE." in activate_custom.stdout, "activation with custom default missing banner")
+        ensure("CAVEMAN MODE ACTIVE — level: ultra" in activate_custom.stdout, "activation with custom default missing banner")
         ensure((claude_dir / ".caveman-active").read_text() == "ultra", "CAVEMAN_DEFAULT_MODE=ultra should set flag to ultra")
         # Test "off" mode — activation skipped, flag removed
         activate_off = run(
             ["node", "hooks/caveman-activate.js"],
             env={"HOME": str(home), "CAVEMAN_DEFAULT_MODE": "off"},
         )
-        ensure("CAVEMAN MODE ACTIVE." not in activate_off.stdout, "off mode should not emit caveman banner")
+        ensure("CAVEMAN MODE ACTIVE" not in activate_off.stdout, "off mode should not emit caveman banner")
         ensure(not (claude_dir / ".caveman-active").exists(), "off mode should remove flag file")
 
         # Test mode tracker with /caveman when default is off — should NOT write flag
@@ -259,9 +324,13 @@ def verify_hook_install_flow() -> None:
         # Reset back to full for subsequent tests
         (claude_dir / ".caveman-active").write_text("full")
 
-        run(
+        subprocess.run(
             ["node", "hooks/caveman-mode-tracker.js"],
-            env={"HOME": str(home)},
+            cwd=ROOT,
+            env={**os.environ, "HOME": str(home)},
+            text=True,
+            input='{"prompt":"hello"}',
+            capture_output=True,
             check=True,
         )
 
@@ -320,6 +389,8 @@ def verify_hook_install_flow() -> None:
 def main() -> int:
     checks = [
         verify_synced_files,
+        verify_extension_sync,
+        verify_copilot_installer_static,
         verify_manifests_and_syntax,
         verify_powershell_static,
         verify_compress_fixtures,
